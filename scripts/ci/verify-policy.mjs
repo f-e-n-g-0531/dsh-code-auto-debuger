@@ -15,7 +15,7 @@ for (const file of files) {
     ),
     file + ": forbidden trigger",
   );
-  const candidateText = text.split("\n  publish:")[0];
+  const candidateText = text.split("\n  publish-npm:")[0];
   assert(
     !/npm publish|gh release|contents: write|packages: write/.test(
       candidateText,

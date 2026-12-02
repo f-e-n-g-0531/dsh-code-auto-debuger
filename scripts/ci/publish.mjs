@@ -1,4 +1,4 @@
-import { readFile, readdir } from "node:fs/promises";
+import { appendFile, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -57,7 +57,13 @@ const endpoint =
   encodeURIComponent(pkg.name) +
   "/" +
   pkg.version;
-let existing = await fetch(endpoint);
+const outputPath = process.env.GITHUB_OUTPUT;
+if (!outputPath) throw Error("GitHub output path is missing");
+async function verifyAndExport() {
+  await verifyPublicPackage(pkg, bytes);
+  await appendFile(outputPath, `archive_sha256=${manifest.sha256}\n`);
+}
+const existing = await fetch(endpoint);
 if (existing.ok) {
   const value = await existing.json();
   if (
@@ -66,7 +72,7 @@ if (existing.ok) {
   )
     throw Error("Existing registry version differs; never overwrite");
   console.log("Existing exact npm artifact verified; publication not repeated");
-  await verifyPublicPackage(pkg, bytes);
+  await verifyAndExport();
   process.exit(0);
 }
 if (existing.status !== 404)
@@ -90,4 +96,4 @@ const r = npm
 if (r.error) throw r.error;
 if (r.status !== 0)
   throw Error("npm publication failed; inspect registry before retrying");
-await verifyPublicPackage(pkg, bytes);
+await verifyAndExport();

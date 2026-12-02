@@ -56,14 +56,16 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
         run: ./scripts/ci/summarize.ps1 -Context 'Validated package'
-  publish:
+  publish-npm:
     needs: candidate
     environment: npm-release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      archive-sha256: ${{ steps.npm.outputs.archive_sha256 }}
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,17 +79,42 @@ jobs:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
       - name: Publish verified package to npm latest
+        id: npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTOMATION_TOKEN }}
         run: node scripts/ci/publish.mjs
+  publish-github:
+    needs: publish-npm
+    environment: dsh-code-auto-debuger-release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-code-auto-debuger-candidate-${{ github.run_id }}
+          path: .release
       - name: Publish GitHub release and verified assets
         env:
           GH_TOKEN: ${{ github.token }}
+          NPM_ARCHIVE_SHA256: ${{ needs.publish-npm.outputs.archive-sha256 }}
         shell: bash
         run: |
           mapfile -t assets < <(find .release -type f \( -name '*.tgz' -o -name 'manifest.json' \))
           test "${#assets[@]}" -eq 2
+          [[ "$NPM_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          archive=$(find .release -type f -name "*.tgz")
+          manifest=$(find .release -type f -name manifest.json)
+          actual=$(sha256sum "$archive" | cut -d " " -f 1)
+          test "$actual" = "$NPM_ARCHIVE_SHA256"
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" --arg hash "$actual" --arg file "$(basename "$archive")" '.commit == $sha and .tag == $tag and .sha256 == $hash and .archive == $file' "$manifest"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease | jq -e '(.isDraft == false) and (.isPrerelease == false)'
             mkdir -p .existing
             gh release download "$GITHUB_REF_NAME" --dir .existing
             for asset in "${assets[@]}"; do cmp "$asset" ".existing/$(basename "$asset")"; done
