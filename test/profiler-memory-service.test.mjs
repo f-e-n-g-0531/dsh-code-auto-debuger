@@ -6,6 +6,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -41,7 +42,9 @@ const memory = {
 };
 
 async function setup(t) {
-  const cwd = await mkdtemp(path.join(os.tmpdir(), "dsh-memory-service-"));
+  const cwd = await mkdtemp(
+    path.join(await realpath(os.tmpdir()), "dsh-memory-service-"),
+  );
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const owner = { sessionId: "fixture-owner", cwd };
   const defaultsFile = path.join(cwd, "defaults.json");

@@ -5,6 +5,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -37,7 +38,9 @@ const scope = Object.freeze({
 const selection = Object.freeze({ ...scope, provider: "fake", model: "test" });
 
 async function profile(t) {
-  const root = await mkdtemp(path.join(tmpdir(), "profiler-ai-profile-"));
+  const root = await mkdtemp(
+    path.join(await realpath(tmpdir()), "profiler-ai-profile-"),
+  );
   t.after(() => rm(root, { recursive: true, force: true }));
   return path.join(root, "profiler-ai-jobs");
 }

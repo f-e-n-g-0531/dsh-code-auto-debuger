@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -240,7 +247,9 @@ test(
   "profile owner can open a shared import and inspect a standalone model result without chat",
   { skip: process.platform !== "win32" },
   async (t) => {
-    const tmp = await mkdtemp(path.join(os.tmpdir(), "profile-profiler-"));
+    const tmp = await mkdtemp(
+      path.join(await realpath(os.tmpdir()), "profile-profiler-"),
+    );
     const profile = path.join(tmp, "profile");
     const a = path.join(tmp, "a"),
       b = path.join(tmp, "b");
