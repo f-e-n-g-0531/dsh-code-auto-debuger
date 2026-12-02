@@ -1,10 +1,15 @@
-param([switch]$AllowNewVisualStudioFixture, [switch]$NativeFixture, [Alias('Bridge')][string]$BridgePath, [switch]$ExtendedCommands, [string]$Marker = 'BREAKPOINT:', [string]$ExpectedFunction = 'Add', [string]$FixtureSolution, [string]$VisualStudio = 'C:/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/devenv.exe')
+param([switch]$AllowNewVisualStudioFixture, [switch]$NativeFixture, [Alias('Bridge')][string]$BridgePath, [switch]$ExtendedCommands, [switch]$ConditionalFixture, [string]$Marker = 'BREAKPOINT:', [string]$ExpectedFunction = 'Add', [string]$FixtureSolution, [string]$VisualStudio = 'C:/Program Files/Microsoft Visual Studio/2022/Community/Common7/IDE/devenv.exe')
 $ErrorActionPreference = 'Stop'
 if (-not $AllowNewVisualStudioFixture) { throw 'Explicit -AllowNewVisualStudioFixture required: starts and controls a new fixture-only VS instance' }
 $root = Split-Path $PSScriptRoot
 $solution = Join-Path $root 'test/fixtures/csharp/DebugFixture.sln'
 $source = Join-Path $root 'test/fixtures/csharp/Program.cs'
 if ($NativeFixture) { $solution=Join-Path $root 'test/fixtures/cpp/build/DshDebugFixture.sln'; $source=Join-Path $root 'test/fixtures/cpp/main.cpp' }
+if ($ConditionalFixture) {
+    # Both built-in fixtures visit this line twice, with the non-target first.
+    $Marker = "CONDITIONAL_STOP:"
+    $ExpectedFunction = "Apply"
+}
 if ($FixtureSolution) { $candidate=(Resolve-Path -LiteralPath $FixtureSolution).Path; $fixtureRoot=(Resolve-Path (Join-Path $root 'test/fixtures')).Path + [IO.Path]::DirectorySeparatorChar; if(-not $candidate.StartsWith($fixtureRoot,[StringComparison]::OrdinalIgnoreCase)){throw 'Only fixture solutions permitted'}; $solution=$candidate }
 $exe = Join-Path $PSScriptRoot 'bin/Release/net8.0-windows/win-x64/dsh-vs-bridge.exe'
 if ($BridgePath) { $exe=(Resolve-Path $BridgePath).Path }
@@ -102,12 +107,21 @@ try {
     if($connected.state -ne 'design'){throw 'Fixture must connect in design mode'}
     # Give asynchronous solution load four bounded read-only observations; no mutation replay.
     for($ready=0;$ready -lt 4;$ready++){ [void](Call 'status'); Start-Sleep -Milliseconds 750 }
-    $bp=Call 'breakpointAdd' @{file=$source;line=$line}
+    $bpParams=@{file=$source;line=$line}
+    if ($ConditionalFixture) { $bpParams.condition=@{field='id';operator='==';value=42} }
+    $bp=Call 'breakpointAdd' $bpParams
+    if ($ConditionalFixture -and $bp.conditionVerified -ne $true) { throw 'Condition not verified; do not launch' }
     if (-not $bp.created -or -not $bp.breakpointId) { throw 'New breakpoint identity missing; inspect before retry' }
     [void](Call 'launch'); Wait-State 'break'
     $snapshot=Call 'snapshot'
     if ($snapshot.stack.Count -eq 0 -or $snapshot.variablesEvaluated -or $snapshot.stack[0].function -notmatch [regex]::Escape($ExpectedFunction)) { throw 'Expected function not observed' }
     if (-not $snapshot.position -or $snapshot.position.file -ine $source -or $snapshot.position.line -ne $line) { throw 'not_verified: newly-created breakpoint source/line hit not proven' }
+    if ($ConditionalFixture) {
+        $bound=Call 'listOwnedBreakpoints'
+        if (-not @($bound.breakpoints | Where-Object { $_.breakpointId -eq $bp.breakpointId -and $_.bound -eq $true }).Count) { throw "Binding not verified" }
+        if ($snapshot.hitBreakpointId -ne $bp.breakpointId) { throw "Exact conditional breakpoint hit not verified" }
+        if ($snapshot.stack.Count -lt 2 -or $snapshot.stack[1].function -notmatch "(?:^|::|\.)TargetCall(?:$|\()") { throw "Conditional filter failed: exact target caller not observed" }
+    }
     [void](Call 'step' @{kind='over'}); Wait-State 'break'
     $after=Call 'snapshot'
     $advanced=$after.position -and $after.position.file -and $after.position.line -gt 0 -and ($after.position.file -ine $snapshot.position.file -or $after.position.line -ne $snapshot.position.line)
@@ -156,4 +170,5 @@ try {
     if($vs) { $vs.Dispose() }
     if ($cleanupErrors.Count) { throw ('Cleanup failed (NOT PASS): '+($cleanupErrors -join '; ')) }
 }
+if ($ConditionalFixture) { Write-Host 'PASS conditional fixture: first (non-target) call passed and exact owned breakpoint stopped on target id=42' }
 Write-Host 'PASS live fixture: exact breakpoint hit, expected function, source advancement, deletion postquery, disconnect and owned cleanup verified'

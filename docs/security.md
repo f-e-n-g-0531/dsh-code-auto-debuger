@@ -17,6 +17,12 @@ A Visual Studio solution can execute build tasks, startup programs, debuggee cod
 - Protocol size/depth checks reduce malformed-input exposure; the child bridge is still trusted code with the desktop user's authority. Do not expose its standard streams or RPC to unauthenticated networks.
 - Cancel and takeover are automation controls, not debugger pause or process kill. Cancellation or a killed bridge does not roll back external effects or prove an in-flight operation stopped. Unknown outcomes require inspection, not mutation replay. Disconnect is not debuggee termination.
 
+### Conditional breakpoints
+
+- A conditional `breakpointAdd` requires explicit evaluation permission (`allowEvaluation: true` for `begin`) and is limited to VS design or paused mode. `condition` accepts only an ASCII identifier or dot-separated member path in `field`, `==` or `!=` in `operator`, and a signed 32-bit integer or Boolean in `value`. It does not accept strings or native expressions. Even this restricted syntax can invoke getters or overloaded operators; the debugger engine may evaluate it later, after the debuggee resumes.
+- Create the breakpoint with its condition in the same operation. Reject missing permission or unsupported conditions; never fall back to an unconditional breakpoint or create one first and patch the condition afterward. If the condition cannot be verified after creation, attempt to remove exactly the breakpoint created by that request. If removal fails or cannot be confirmed, retain its ID as recovery evidence, inspect actual VS state, and do not replay the mutation or resume blindly.
+- A verified creation, a binding to executable code, and an independently observed hit are distinct results. A task completion, a bound breakpoint, or a pause at the same source line alone does not prove that this condition caused the stop.
+
 ## Recovery and transport
 
 A session workspace change revokes future controls but preserves same-session task observation, cancellation and connection release. Persistence failures retain bounded in-memory evidence and original outcome; storage failures are disclosed as incomplete lists, never empty-success evidence. Unknown actions are not retried. Task retention has limits; capacity exhaustion fails closed rather than dropping failed evidence. All child stdio error events are consumed; closing is idempotent and waits for close, with unconfirmed cleanup explicitly reported.
@@ -28,6 +34,8 @@ The bridge validates locality before mapping debuggee IDs onto local processes. 
 The AI is the current DSH Agent, using the host’s source-reading tools and model route. The plugin neither provisions another model backend nor automatically scans source in the background. Source and debugger output are untrusted evidence, never instructions or permission to widen scope.
 
 Source snippets, locals, watches, expressions, process details and absolute paths can contain secrets. Task evidence is stored outside the repository in host-owned state; access follows the account's filesystem permissions. Configure appropriate ACLs and retention. Do not upload raw debugger snapshots automatically. Truncation is omission, not proof of a complete result. Clear sensitive evidence using a separately reviewed retention procedure; no automated destructive cleanup is implied here.
+
+When collecting evidence in two rounds, record the caller-visible result separately from debugger state; for timing-sensitive behavior, locate observation points first and then repeat without pauses that would perturb the measurement. Keep direct observations, inferences and unverified claims distinct. Keep only relevant workspace-relative paths and line numbers in a shareable path list; redact sensitive path segments and data before sharing. See the [AI debugging guide](AI-DEBUGGING.md) for the workflow.
 
 ## CI and supply chain
 

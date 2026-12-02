@@ -17,11 +17,19 @@ internal static class AnalysisEntry
             var result = args switch
             {
                 ["processes"] => BuiltinCapture.ListProcesses(),
-                ["record", var pid, var seconds, var target, var ticks] => BuiltinCapture.Run(ParseInt(pid), ParseInt(seconds), target, long.Parse(ticks, NumberStyles.None, CultureInfo.InvariantCulture)),
+                ["record", var pid, var seconds, var target, var ticks] => Record(pid, seconds, target, ticks),
+                ["record", var pid, var seconds, var target, var ticks, "network"] => Record(pid, seconds, target, ticks, network: true),
+                ["record", var pid, var seconds, var target, var ticks, "heap"] => Record(pid, seconds, target, ticks, heap: true),
+                ["record", var pid, var seconds, var target, var ticks, "heap-network"] => Record(pid, seconds, target, ticks, network: true, heap: true),
                 ["inspect", var file] => WithLog(file, Inspect),
                 ["frames", var file, var index] => WithLog(file, log => Frames(log, FindProcess(log, index))),
                 ["analyze", var file, var index, var pdb, var start, var end] => AnalyzeFile(file, index, pdb, start, end),
-                _ => throw new ArgumentException("用法：inspect ETL | frames ETL INDEX | analyze ETL INDEX PDBDIR START_MS END_MS | processes | record PID SECONDS OUTPUT.etl START_TICKS")
+                ["heap", var file, var index, var pdb, var start, var end] => AnalyzeFile(file, index, pdb, start, end, heap: true),
+                ["stack-events", var file, var index, var pdb, var start, var end, var kind, var offset, var limit] =>
+                    StackEventsFile(file, index, pdb, start, end, kind, offset, limit),
+                ["network", var file, var index, var start, var end] => WithLog(file, log =>
+                    NetworkAnalysis.Analyze(log, FindProcess(log, index), ParseMs(start), ParseMs(end))),
+                _ => throw new ArgumentException("用法：inspect ETL | frames ETL INDEX | analyze/heap ETL INDEX PDBDIR START_MS END_MS | stack-events ETL INDEX PDBDIR START_MS END_MS cpu|heap OFFSET LIMIT | network ETL INDEX START_MS END_MS | processes | record PID SECONDS OUTPUT.etl START_TICKS [network|heap|heap-network]")
             };
             Console.WriteLine(JsonSerializer.Serialize(result));
             return 0;
@@ -40,10 +48,60 @@ internal static class AnalysisEntry
         return double.IsFinite(n) && n >= 0 ? n : throw new ArgumentException("无效时间。");
     }
 
-    private static object AnalyzeFile(string file, string index, string pdb, string start, string end)
+    private static object Record(string pid, string seconds, string target, string ticks, bool network = false, bool heap = false) =>
+        BuiltinCapture.Run(ParseInt(pid), ParseInt(seconds), target,
+            long.Parse(ticks, NumberStyles.None, CultureInfo.InvariantCulture), network, heap);
+
+    private static object AnalyzeFile(string file, string index, string pdb, string start, string end, bool heap = false)
     {
         var directory = ValidatePdbDirectory(pdb);
-        return WithLog(file, log => Analyze(log, FindProcess(log, index), directory, ParseMs(start), ParseMs(end)));
+        var startMs = ParseMs(start);
+        var endMs = ParseMs(end);
+        return WithLog(file, log =>
+        {
+            var process = FindProcess(log, index);
+            if (!heap) return Analyze(log, process, directory, startMs, endMs);
+            using var symbols = new OfflineSymbols(process, directory);
+            var warnings = new List<string>();
+            var result = HeapAnalysis.Analyze(log, process, startMs, endMs, warnings,
+                symbols.ResolveHeapFrame);
+            if (symbols.Matched == 0 && result.rows.Any(r => r.stack.Length != 0))
+                warnings.Add("未解析的堆栈地址显示模块及偏移，或原始地址；没有匹配的本地原生 PDB。");
+            else if (symbols.Unmatched.Count > 0)
+                warnings.Add("部分堆栈模块没有匹配的本地原生 PDB，仍显示模块及偏移。");
+            if (symbols.IndexIncomplete) warnings.Add("PDB 目录扫描不完整。");
+            if (symbols.HeapSourceLookupsTruncated) warnings.Add("堆栈源码位置查询达到上限，剩余地址只显示函数或偏移。");
+            if (symbols.HeapSourceLocations != 0) warnings.Add("堆栈源码行映射到 ETL 中记录的地址；上层帧为返回地址，不保证精确指向调用指令。");
+            return result;
+        });
+    }
+
+    private static object StackEventsFile(string file, string index, string pdb, string start, string end,
+        string kind, string offset, string limit)
+    {
+        if (kind is not ("cpu" or "heap") ||
+            !int.TryParse(index, NumberStyles.None, CultureInfo.InvariantCulture, out _) ||
+            !int.TryParse(offset, NumberStyles.None, CultureInfo.InvariantCulture, out var skip) ||
+            !int.TryParse(limit, NumberStyles.None, CultureInfo.InvariantCulture, out var take) || take == 0 ||
+            !double.TryParse(start, NumberStyles.Float, CultureInfo.InvariantCulture, out var startMs) ||
+            !double.TryParse(end, NumberStyles.Float, CultureInfo.InvariantCulture, out var endMs) ||
+            !double.IsFinite(startMs) || !double.IsFinite(endMs) || startMs < 0 || startMs >= endMs)
+            throw new ArgumentException("无效的逐事件调用栈参数。");
+        try
+        {
+            var directory = ValidatePdbDirectory(pdb);
+            return WithLog(file, log =>
+            {
+                var process = FindProcess(log, index);
+                using var symbols = new OfflineSymbols(process, directory);
+                return RawStackEvidence.Read(log, process, symbols, startMs, endMs, kind, skip, take);
+            });
+        }
+        catch (Exception)
+        {
+            // File-system and ETL/SymbolReader exceptions can expose absolute paths or trace data.
+            throw new InvalidOperationException("无法读取逐事件调用栈；请检查 ETL、进程实例、录制区间或本地 PDB 目录。");
+        }
     }
 
     private static string ValidatePdbDirectory(string input)
@@ -129,7 +187,7 @@ internal static class AnalysisEntry
         return new { streams = streams.Where(kv => kv.Value.Count >= 2).OrderByDescending(kv => kv.Value.Count).Select(kv => new { swapChain = $"0x{kv.Key:X}", presents = kv.Value }).ToArray(), warnings };
     }
 
-    private sealed record FunctionKey(int Module, ulong Rva, string Name);
+    internal sealed record FunctionKey(int Module, ulong Rva, string Name);
     private sealed class Counter { public int Self; public int Inclusive; }
     private sealed class ThreadStats
     {
@@ -171,7 +229,12 @@ internal static class AnalysisEntry
             if (stack != null) stackSamples++;
             var ip = cpu.IntructionPointerCodeAddress();
             var names = new List<FunctionKey>();
-            if (ip != null) names.Add(symbols.Resolve(ip, e.TimeStampRelativeMSec));
+            if (ip != null)
+            {
+                var self = symbols.Resolve(ip, e.TimeStampRelativeMSec);
+                names.Add(self);
+                symbols.CountSourceInstruction(ip, cpu.InstructionPointer, e.TimeStampRelativeMSec, self);
+            }
             for (int depth = 0; stack != null && depth < 128; depth++, stack = stack.Caller)
             {
                 var key = symbols.Resolve(stack.CodeAddress, e.TimeStampRelativeMSec);
@@ -203,12 +266,15 @@ internal static class AnalysisEntry
         if (symbols.Matched == 0) warnings.Add("没有加载匹配的本地原生 PDB；未解析的地址显示模块及偏移。");
         else if (symbols.Unmatched.Count > 0) warnings.Add("部分模块没有匹配的 PDB，仍显示模块及偏移。");
         if (symbols.IndexIncomplete) warnings.Add("符号目录搜索不完整：有不可访问的子目录，或达到扫描上限。");
+        var sourceLines = symbols.GetSourceLines();
+        if (symbols.SourceCollectionTruncated || symbols.SourceLookupsTruncated)
+            warnings.Add("源码行统计已达到上限（最多收集 65,536 个不同指令位置，查询其中采样最多的 16,384 个）；未覆盖所有位置，排序不代表完整热点排名。");
         var interval = log.SampleProfileInterval.TotalMilliseconds;
         return new
         {
             mainThreadId = EstimateMainThread(process),
             startMs = start, endMs = end, samples, stackSamples, warnings, matchedPdbs = symbols.Matched, matchedSymbolModules = symbols.MatchedNames, unmatchedSymbolModules = symbols.Unmatched,
-            intervalMs = interval > 0 ? (double?)interval : null,
+            intervalMs = interval > 0 ? (double?)interval : null, sourceLines,
             threads = threads.OrderByDescending(kv => kv.Value.Samples).ThenBy(kv => kv.Key).Take(64).Select(kv => new
             {
                 tid = kv.Key, samples = kv.Value.Samples,
@@ -220,7 +286,7 @@ internal static class AnalysisEntry
         };
     }
 
-    private sealed class OfflineSymbols : IDisposable
+    internal sealed class OfflineSymbols : IDisposable
     {
         private readonly TraceProcess process;
         private readonly string directory;
@@ -258,6 +324,131 @@ internal static class AnalysisEntry
             if (locations.Count < 500_000) locations[(id, rva)] = key;
             return key;
         }
+        private readonly Dictionary<(int Module, uint Rva), string> heapFrames = new();
+        public bool HeapSourceLookupsTruncated { get; private set; }
+        public int HeapSourceLocations { get; private set; }
+
+        public string ResolveHeapFrame(TraceCodeAddress address, double time)
+        {
+            var function = Resolve(address, time);
+            if (!pdbs.TryGetValue(function.Module, out var native) || native == null) return function.Name;
+            var loaded = process.LoadedModules.GetModuleContainingAddress(address.Address, time);
+            if (loaded?.ModuleFile == null || (int)loaded.ModuleFile.ModuleFileIndex != function.Module ||
+                address.Address < loaded.ImageBase || address.Address - loaded.ImageBase > uint.MaxValue) return function.Name;
+            var rva = (uint)(address.Address - loaded.ImageBase);
+            var key = (function.Module, rva);
+            if (heapFrames.TryGetValue(key, out var cached)) return cached;
+            if (heapFrames.Count >= MaxSourceLookups)
+            {
+                HeapSourceLookupsTruncated = true;
+                return function.Name;
+            }
+            var frame = function.Name;
+            try
+            {
+                // Use the recorded frame address, not the function start or an assumed call instruction.
+                var location = native.SourceLocationForRva(rva);
+                var file = location?.SourceFile?.BuildTimeFilePath;
+                if (location != null && location.LineNumber > 0 && location.LineNumber != 0xFEEFEE &&
+                    !string.IsNullOrWhiteSpace(file) && file.Length <= 4096)
+                {
+                    frame = $"{frame} ({Clip(Path.GetFileName(file))}:{location.LineNumber})";
+                    HeapSourceLocations++;
+                }
+            }
+            catch (System.Runtime.InteropServices.COMException) { }
+            heapFrames.Add(key, frame);
+            return frame;
+        }
+
+        private readonly Dictionary<(int Module, uint Rva), string> rawFrames = new();
+
+        public string ResolveRawFrame(TraceCodeAddress address, double time)
+        {
+            var function = Resolve(address, time);
+            // A symbol can contain embedded paths (e.g. compiler-generated names).
+            var label = SafeRawLabel(function.Name, address.Address);
+            if (!pdbs.TryGetValue(function.Module, out var native) || native == null) return label;
+            var loaded = process.LoadedModules.GetModuleContainingAddress(address.Address, time);
+            if (loaded?.ModuleFile == null || (int)loaded.ModuleFile.ModuleFileIndex != function.Module ||
+                address.Address < loaded.ImageBase || address.Address - loaded.ImageBase > uint.MaxValue) return label;
+            var rva = (uint)(address.Address - loaded.ImageBase);
+            var key = (function.Module, rva);
+            if (rawFrames.TryGetValue(key, out var cached)) return cached;
+            try
+            {
+                // Upper frames are recorded return addresses; do not infer caller instruction addresses.
+                var location = native.SourceLocationForRva(rva);
+                var path = location?.SourceFile?.BuildTimeFilePath;
+                if (location != null && location.LineNumber > 0 && location.LineNumber != 0xFEEFEE &&
+                    !string.IsNullOrWhiteSpace(path) && path.Length <= 4096)
+                {
+                    var file = Path.GetFileName(path);
+                    if (!string.IsNullOrWhiteSpace(file) && file.IndexOfAny(['/', '\\', ':']) < 0)
+                        label = $"{label} ({RawClip(file, 80)}:{location.LineNumber})";
+                }
+            }
+            catch (System.Runtime.InteropServices.COMException) { }
+            // Bound the cache, not the number of resolved frames or source lookups.
+            if (rawFrames.Count < MaxSourceLookups) rawFrames.Add(key, label);
+            return label;
+        }
+
+        private static string SafeRawLabel(string text, ulong address) =>
+            text.IndexOfAny(['/', '\\']) < 0 ? RawClip(text, 160) : $"0x{address:X}";
+
+        private static string RawClip(string text, int limit) =>
+            text.Length > limit ? text[..(limit - 1)] + "…" : text;
+
+        private const int MaxSourceInstructions = 65_536;
+        private const int MaxSourceLookups = 16_384;
+        private const int MaxSourceLines = 100;
+        private readonly Dictionary<(int Module, uint Rva), (FunctionKey Function, int Samples)> sourceInstructions = new();
+        public bool SourceCollectionTruncated { get; private set; }
+        public bool SourceLookupsTruncated => sourceInstructions.Count > MaxSourceLookups;
+
+        public void CountSourceInstruction(TraceCodeAddress address, ulong instructionPointer, double time, FunctionKey function)
+        {
+            // Use only the sampled IP, never a caller/return address or a function start RVA.
+            if (address.Address != instructionPointer || !pdbs.TryGetValue(function.Module, out var native) || native == null) return;
+            var loaded = process.LoadedModules.GetModuleContainingAddress(instructionPointer, time);
+            // Unlike function labels, source lines require the trace's confirmed per-process image base.
+            if (loaded?.ModuleFile == null || (int)loaded.ModuleFile.ModuleFileIndex != function.Module || instructionPointer < loaded.ImageBase) return;
+            ulong rva = instructionPointer - loaded.ImageBase;
+            if (rva > uint.MaxValue) return;
+            var key = (function.Module, (uint)rva);
+            if (!sourceInstructions.TryGetValue(key, out var hits) && sourceInstructions.Count >= MaxSourceInstructions)
+            {
+                SourceCollectionTruncated = true;
+                return;
+            }
+            sourceInstructions[key] = (function, hits.Samples + 1);
+        }
+
+        public object[] GetSourceLines()
+        {
+            var lines = new Dictionary<(string File, int Line, string Function), int>();
+            foreach (var (instruction, hits) in sourceInstructions.OrderByDescending(kv => kv.Value.Samples)
+                .ThenBy(kv => kv.Key.Module).ThenBy(kv => kv.Key.Rva).Take(MaxSourceLookups))
+            {
+                try
+                {
+                    // Read only the build-time metadata from a GUID+age-matched local PDB. Never fetch the source.
+                    var location = pdbs[instruction.Module]!.SourceLocationForRva(instruction.Rva);
+                    if (location == null || location.LineNumber <= 0 || location.LineNumber == 0xFEEFEE) continue;
+                    var file = location.SourceFile?.BuildTimeFilePath;
+                    if (string.IsNullOrWhiteSpace(file) || file.Length > 4096) continue;
+                    var key = (file, location.LineNumber, hits.Function.Name);
+                    lines.TryGetValue(key, out int samples);
+                    lines[key] = samples + hits.Samples;
+                }
+                catch (System.Runtime.InteropServices.COMException) { }
+            }
+            return lines.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key.File, StringComparer.Ordinal)
+                .ThenBy(kv => kv.Key.Line).ThenBy(kv => kv.Key.Function, StringComparer.Ordinal)
+                .Take(MaxSourceLines).Select(kv => new { file = kv.Key.File, line = kv.Key.Line, samples = kv.Value, @function = kv.Key.Function }).ToArray();
+        }
+
         private static string Clip(string s) => s.Length > 160 ? s[..160] : s;
         private readonly Dictionary<string, List<string>> candidates = new(StringComparer.OrdinalIgnoreCase);
         private readonly SortedSet<string> matchedNames = new(StringComparer.OrdinalIgnoreCase);

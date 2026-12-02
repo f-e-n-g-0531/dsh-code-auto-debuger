@@ -12,7 +12,10 @@ test("DSH can resolve localized plugin titles through package exports", async ()
 });
 test("package exposes built DSH entries and candidate-only scripts", async () => {
   const p = JSON.parse(await readFile("package.json", "utf8"));
-  assert.equal(p.version, "0.2.0");
+  assert.match(p.version, /^[0-9]+[.][0-9]+[.][0-9]+$/);
+  const lock = JSON.parse(await readFile("package-lock.json", "utf8"));
+  assert.equal(lock.version, p.version);
+  assert.equal(lock.packages[""].version, p.version);
   assert.equal(p.exports["."], "./dist/plugin.js");
   assert.equal(p.dsh.bundle.patch, "./cordis.patch.yml");
   assert(!p.scripts.publish);

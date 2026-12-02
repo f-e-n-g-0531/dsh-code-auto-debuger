@@ -51,6 +51,18 @@ Exercise negative paths: ambiguous/missing instance; target process restart; sol
 
 After building the native CMake fixture, scripts/service-smoke.mjs can start its own dedicated VS instance only with DSH_AUTO_DEBUG_NEW_FIXTURE=1 and DSH_AUTO_DEBUG_VS_EXE pointing to devenv.exe. DSH_AUTO_DEBUG_FIXTURE_SOLUTION may select a freshly generated native solution below test/fixtures. It validates the legacy Node-service preview/execute/wait/snapshot path and cleans only its owned fixture processes; it does not validate the dynamic `begin` / `perform` Agent loop. It is not a production target automation script. Prefer a fresh generated solution to avoid persisted VS breakpoints. See [local acceptance](ACCEPTANCE-0.1.1.md).
 
+### Conditional breakpoint fixture
+
+On a dedicated desktop, with the built-in C# fixture and a built bridge:
+
+```powershell
+./bridge/IntegrationSmoke.ps1 -AllowNewVisualStudioFixture -ConditionalFixture -BridgePath ./dist/bridge/win-x64/dsh-vs-bridge.exe
+```
+
+For the native equivalent, generate and build the C++ fixture and add `-NativeFixture`; a fresh generated solution may be passed with `-FixtureSolution`.
+
+The first call to the marked line uses `id=7`; the next uses `id=42`. The test requires condition readback, verified binding, exact owned hit ID and the `TargetCall` caller frame, which passes `id=42` without invoking debugger expression evaluation. On 2026-11-24 the dedicated VS 2022 C++ bridge run verified those checks, source advancement, breakpoint removal and owned-process cleanup. The C# run did not expose the fixture solution path through DTE and stopped before debugging; managed-engine and full DSH workflow acceptance remain unverified. The offline COM harness separately simulates a dropped condition and verifies exact deletion or retention of a recovery ID; it does not prove live handling by a particular engine.
+
 ## Reporting
 
 Report exact commit, OS/VS/.NET/Node versions, selected fixture and tested actions, command exit codes, limitations and whether any real Visual Studio test ran. Remove sensitive locals, expressions, source paths and environment secrets before sharing logs. Candidate build success is not independent acceptance, release publication or production approval.

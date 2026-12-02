@@ -12,7 +12,25 @@ public sealed class TypeObservationFailure
     public int Type => throw new COMException("type unavailable");
 }
 public sealed class EmptyChildren { public int Count => 0; }
-public sealed class CreatedBreakpoint { public int Deleted; public object Children => new EmptyChildren(); public int Type => 2; public void Delete() { Deleted++; } }
+public sealed class CreatedBreakpoint
+{
+    public int Deleted; public bool DeleteFails;
+    public string Condition { get; set; } = ""; public int ConditionType { get; set; } = 1;
+    public object Children => new EmptyChildren(); public int Type => 2;
+    public void Delete() { if (DeleteFails) throw new COMException("Delete failed"); Deleted++; }
+}
+public sealed class FakeAddCollection
+{
+    public int Calls; public string? SentCondition; public int SentConditionType;
+    public bool DropCondition; public FailingCreationCollection Returned = new();
+    public object Add(string function, string file, int line, int column, string condition, int conditionType, string language, string data, int dataCount, string address, int hitCount, int hitCountType)
+    {
+        Calls++; SentCondition = condition; SentConditionType = conditionType;
+        Returned.Created.Condition = DropCondition ? "" : condition;
+        Returned.Created.ConditionType = conditionType;
+        return Returned;
+    }
+}
 public sealed class FailingCreationCollection
 {
     public bool CountBusy; public bool ItemBusy; public int ItemCalls; public CreatedBreakpoint Created = new();
@@ -57,6 +75,40 @@ internal static class Harness
             if(!recovered.GetProperty("bound").GetBoolean()) throw new Exception("Read-only resolve failed");
             creation.DeleteExact();
             if(returned.Created.Deleted != 1) throw new Exception("Exact creation remove failed");
+        }
+        static string? ParseCondition(string json) => Protocol.BreakpointCondition(JsonSerializer.Deserialize<JsonElement>(json));
+        if (ParseCondition("{}") != null ||
+            ParseCondition("""{"condition":{"field":"item.id","operator":"==","value":-2147483648}}""") != "item.id == -2147483648" ||
+            ParseCondition("""{"condition":{"field":"enabled","operator":"!=","value":false}}""") != "enabled != false")
+            throw new Exception("Unexpected condition compilation");
+        foreach (string json in new[] {
+            """{"condition":{"field":"item.Get()","operator":"==","value":1}}""",
+            """{"condition":{"field":"item:id","operator":"==","value":1}}""",
+            """{"condition":{"field":"item","operator":"==","value":"1"}}""",
+            """{"condition":{"field":"item","operator":"==","value":2147483648}}""",
+            """{"condition":{"field":"item","operator":"==","value":1.5}}""",
+            """{"condition":{"field":"item","field":"other","operator":"==","value":1}}"""
+        })
+        {
+            try { ParseCondition(json); throw new Exception("Invalid condition accepted"); }
+            catch (BridgeError e) when (e.Code == "INVALID_REQUEST") { }
+        }
+        foreach (var scenario in new[] { "verified", "removed", "retained" })
+        {
+            using var conditionSession = new VisualStudioSession();
+            var fake = new FakeAddCollection { DropCondition = scenario != "verified" };
+            fake.Returned.Created.DeleteFails = scenario == "retained";
+            var result = JsonSerializer.SerializeToElement(conditionSession.AddOwnedBreakpoint(fake, "fixture.cs", 7, "item.id == 42"));
+            if (fake.Calls != 1 || fake.SentCondition != "item.id == 42" || fake.SentConditionType != 1 ||
+                result.GetProperty("conditionVerified").GetBoolean() != (scenario == "verified"))
+                throw new Exception("Conditional Add or observation incorrect");
+            var listed = JsonSerializer.SerializeToElement(conditionSession.Execute(Protocol.Parse("""{"protocol":1,"id":1,"method":"listOwnedBreakpoints"}"""))).GetProperty("breakpoints");
+            if (listed.GetArrayLength() != (scenario == "removed" ? 0 : 1) ||
+                fake.Returned.Created.Deleted != (scenario == "removed" ? 1 : 0))
+                throw new Exception("Unexpected cleanup/ownership outcome");
+            if (scenario == "retained" && (!result.GetProperty("cleanupRequired").GetBoolean() ||
+                listed[0].GetProperty("breakpointId").GetString() != result.GetProperty("breakpointId").GetString()))
+                throw new Exception("Cleanup recovery ID lost");
         }
         // Arbitrary matching test GUID, not a claimed built-in transport GUID.
         const string transportId = "{11111111-2222-3333-4444-555555555555}";

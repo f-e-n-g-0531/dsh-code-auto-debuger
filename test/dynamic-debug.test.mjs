@@ -33,6 +33,7 @@ async function setup(t, storeFactory) {
   const calls = [];
   let state = "break",
     failAction,
+    breakpointResult,
     startTime = "process-start",
     block,
     debuggeeStart = "debuggee";
@@ -57,6 +58,8 @@ async function setup(t, storeFactory) {
         });
       }
       if (action === failAction) throw new Error("response lost");
+      if (action === "breakpointAdd" && breakpointResult)
+        return breakpointResult;
       if (action === "continue") state = "running";
       if (action === "pause") state = "break";
       if (action === "snapshot")
@@ -96,6 +99,7 @@ async function setup(t, storeFactory) {
     target,
     state: (s) => (state = s),
     fail: (a) => (failAction = a),
+    breakpointResult: (r) => (breakpointResult = r),
     processStart: (s) => (startTime = s),
     moveWorkspace: (cwd) => (workspace = cwd),
     callsLimit: (n) => (callsLimit = n),
@@ -134,6 +138,97 @@ test("dynamic feedback performs two independently chosen actions without preview
   assert.equal(view.history.length, 2);
   assert(!x.calls.some((c) => c.action === "preview"));
 });
+test("conditional breakpoint requires explicit evaluation scope and rejects expression syntax", async (t) => {
+  const denied = await setup(t),
+    basic = await denied.begin();
+  const condition = { field: "request.id", operator: "==", value: 42 };
+  const params = (x, c = condition) => ({
+    file: x.target.solutionPath,
+    line: 9,
+    condition: c,
+  });
+  await assert.rejects(
+    denied.perform(basic, "condition", "breakpointAdd", params(denied)),
+    { code: "RISK_NOT_AUTHORIZED" },
+  );
+  assert(!denied.calls.some((x) => x.action === "breakpointAdd"));
+
+  const x = await setup(t),
+    scoped = await x.begin({ allowEvaluation: true });
+  for (const [idx, invalid] of [
+    { ...condition, field: "request:id" },
+    { ...condition, field: "request.id\n" },
+    { ...condition, field: "request.getId()" },
+    { ...condition, operator: "=" },
+    { ...condition, value: "42" },
+    { ...condition, value: 2147483648 },
+    { ...condition, value: 1.5 },
+  ].entries())
+    await assert.rejects(
+      x.perform(scoped, "invalid" + idx, "breakpointAdd", params(x, invalid)),
+      { code: "INVALID_PLAN" },
+    );
+  x.state("running");
+  assert.equal(
+    (await x.perform(scoped, "running", "breakpointAdd", params(x))).error.code,
+    "INVALID_STATE",
+  );
+  assert(!x.calls.some((c) => c.action === "breakpointAdd"));
+
+  x.state("break");
+  x.breakpointResult({
+    created: true,
+    conditionVerified: true,
+    bound: false,
+    breakpointId: "condition-id",
+  });
+  const result = await x.perform(scoped, "valid", "breakpointAdd", params(x));
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.actionResult.bound, false);
+  assert.deepEqual(
+    x.calls.find((c) => c.action === "breakpointAdd").params.condition,
+    condition,
+  );
+
+  x.breakpointResult({
+    created: true,
+    conditionVerified: false,
+    cleanupRequired: true,
+    breakpointId: "cleanup-id",
+  });
+  const rejected = await x.perform(
+    scoped,
+    "rejected",
+    "breakpointAdd",
+    params(x),
+  );
+  assert.equal(rejected.status, "failed");
+  assert.equal(rejected.error.code, "CONDITION_NOT_VERIFIED");
+  assert.equal(rejected.actionResult.breakpointId, "cleanup-id");
+  assert.equal(
+    (await x.perform(scoped, "rejected", "breakpointAdd", params(x))).jobId,
+    rejected.jobId,
+  );
+  assert.equal(x.calls.filter((c) => c.action === "breakpointAdd").length, 2);
+  assert.equal(
+    (await x.perform(scoped, "blocked", "continue")).error.code,
+    "BREAKPOINT_CLEANUP_REQUIRED",
+  );
+  assert(!x.calls.some((c) => c.action === "continue"));
+  assert.equal(
+    (
+      await x.perform(scoped, "cleanup", "breakpointRemove", {
+        breakpointId: "cleanup-id",
+      })
+    ).status,
+    "succeeded",
+  );
+  assert.equal(
+    (await x.perform(scoped, "resumed", "continue")).status,
+    "succeeded",
+  );
+});
+
 test("manual debuggee replacement is rejected without binding old debugger state", async (t) => {
   const x = await setup(t),
     i = await x.begin();

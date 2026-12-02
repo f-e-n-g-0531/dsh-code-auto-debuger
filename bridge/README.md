@@ -23,9 +23,9 @@ Malformed envelopes return id:null. Unknown/duplicate fields, unknown methods, i
 | disconnect | {} | {state:"disconnected",target:null} |
 | status | {} | {state,target,debuggees:[{processId,startTime}]} |
 | processDescribe | {processId} | {processId,startTime} |
-| snapshot | {} | {state,target,stopId,stopIdentity,position,threads,stack,truncated,variablesEvaluated:false} |
+| snapshot | {} | {state,target,stopId,stopIdentity,position,threads,stack,truncated,variablesEvaluated:false,hitBreakpointId} |
 | evaluate | {expression} | {expression,valid,type,value,risky:true} |
-| breakpointAdd | {file,line} | {created:true,breakpointId,bound:boolean or null,pendingCreation?,observationError?} |
+| breakpointAdd | {file,line,condition?} | {created:true,breakpointId,bound:boolean or null,conditionVerified?,cleanupRequired?,removed?,pendingCreation?,observationError?} |
 | listOwnedBreakpoints | {} | {breakpoints:[creation observations]} |
 | breakpointRemove | {breakpointId} | command result |
 | launch, continue, pause, detach, terminate | {} | command result |
@@ -33,6 +33,8 @@ Malformed envelopes return id:null. Unknown/duplicate fields, unknown methods, i
 | step | {kind:"into" or "over" or "out"} | command result |
 
 Command result: {accepted:true,outcome:"command_returned",target}. This records DTE return, **not** completion of asynchronous debugging work. Poll status explicitly. States: design/running/break/disconnected. launch requires design, continue/step/evaluate require break, pause requires running, attach requires design, detach/terminate require running or break. terminate stops debuggees, never Visual Studio.
+
+`condition` is an optional `{field,operator,value}` comparison: an ASCII identifier/member path, `==` or `!=`, and an int32 or Boolean. It requires design/break mode. The parent must authorize evaluation on hit; the bridge does not accept a raw condition expression. Add passes the condition directly to VS and verifies readback. If readback fails, the bridge attempts exact deletion and blocks execution-changing resume actions while a cleanup-required entry is retained. `hitBreakpointId` is populated only when the current break reason is a breakpoint and the debugger reports an exact owned COM object or its child. Null is not proof of no hit.
 
 ## Target and ownership safety
 

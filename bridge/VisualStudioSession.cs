@@ -234,7 +234,7 @@ internal sealed class VisualStudioSession : IDisposable
             case "listOwnedBreakpoints": Protocol.Fields(p); return new { breakpoints = breakpoints.Select(pair => pair.Value.Observe(pair.Key)).ToArray() };
             case "snapshot": Protocol.Fields(p); return Snapshot();
             case "evaluate": Protocol.Fields(p, "expression"); break;
-            case "breakpointAdd": Protocol.Fields(p, "file", "line"); break;
+            case "breakpointAdd": Protocol.Fields(p, "file", "line", "condition"); break;
             case "breakpointRemove": Protocol.Fields(p, "breakpointId"); break;
             case "attach": Protocol.Fields(p, "processId", "expectedStartTime"); break;
             case "step": Protocol.Fields(p, "kind"); break;
@@ -246,11 +246,15 @@ internal sealed class VisualStudioSession : IDisposable
 
     private object Command(string method, JsonElement p)
     {
+        var condition = method == "breakpointAdd" ? Protocol.BreakpointCondition(p) : null;
         using var scope = new ComScope();
         dynamic automation = Validate();
         dynamic debugger = scope.Hold(automation.Debugger);
         string state = State(debugger);
         if (state is "break" or "running") _ = Debuggees(debugger, scope);
+        if (method is ("breakpointAdd" or "launch" or "attach" or "continue" or "step") &&
+            breakpoints.Values.Any(bp => bp.RequiresConditionCleanup))
+            throw new BridgeError("BREAKPOINT_CLEANUP_REQUIRED", "Remove the unverified breakpoint before proceeding");
         switch (method)
         {
             case "evaluate":
@@ -261,13 +265,8 @@ internal sealed class VisualStudioSession : IDisposable
             case "breakpointAdd":
                 string file = Canonical(Protocol.Text(p, "file", 32768));
                 int line = Protocol.PositiveInt(p, "line");
-                dynamic collection = scope.Hold(debugger.Breakpoints);
-                // Retain the exact Add return before any Count/Item COM observation.
-                object added = collection.Add("", file, line, 1, "", 1, "", "", 1, "", 0, 1);
-                string id = Guid.NewGuid().ToString("N");
-                var creation = new OwnedBreakpointCreation(added);
-                breakpoints.Add(id, creation);
-                return creation.Observe(id);
+                if (condition != null) Require(state, "design", "break");
+                return AddOwnedBreakpoint((object)scope.Hold(debugger.Breakpoints), file, line, condition);
             case "breakpointRemove":
                 string breakpointId = Protocol.Text(p, "breakpointId", 64);
                 if (!breakpoints.TryGetValue(breakpointId, out var owned)) throw new BridgeError("NOT_OWNED", "Only breakpoints created by this connection may be removed");
@@ -340,20 +339,56 @@ internal sealed class VisualStudioSession : IDisposable
         return new { accepted = true, outcome = "command_returned", target };
     }
 
-    internal static object ObserveCreatedBreakpoint(string id, object bp, ComScope scope)
+    internal object AddOwnedBreakpoint(object collection, string file, int line, string? condition)
+    {
+        // Send the condition in Add itself; never create an unconditional breakpoint as a fallback.
+        object added = ((dynamic)collection).Add("", file, line, 1, condition ?? "",
+            (int)EnvDTE.dbgBreakpointConditionType.dbgBreakpointConditionTypeWhenTrue, "", "", 1, "", 0, 1);
+        string id = Guid.NewGuid().ToString("N");
+        var creation = new OwnedBreakpointCreation(added, condition);
+        breakpoints.Add(id, creation);
+        try { creation.VerifyCondition(); }
+        catch (Exception)
+        {
+            try { creation.DeleteExact(); }
+            catch (Exception) { return creation.Observe(id); }
+            breakpoints.Remove(id);
+            creation.Dispose();
+            return new { breakpointId = id, created = true, bound = (bool?)null, conditionVerified = false, cleanupRequired = false, removed = true, observationError = "Condition readback failed; exact breakpoint deleted" };
+        }
+        return creation.Observe(id);
+    }
+
+    internal static object ObserveCreatedBreakpoint(string id, object bp, ComScope scope, bool? conditionVerified = null)
     {
                 // DTE 1 = pending, 2 = bound. A pending parent may own bound children.
                 try
                 {
                     dynamic children = scope.Hold(((dynamic)new ComDispatch(bp)).Children);
-                    return new { breakpointId = id, created = true, bound = (bool?)((int)((dynamic)new ComDispatch(bp)).Type == 2 || (int)children.Count > 0), observationError = (string?)null };
+                    return new { breakpointId = id, created = true, conditionVerified, bound = (bool?)((int)((dynamic)new ComDispatch(bp)).Type == 2 || (int)children.Count > 0), observationError = (string?)null };
                 }
                 catch (Exception)
                 {
                     // Add already succeeded. Preserve its ID and forbid callers from
                     // treating a subsequent observational COM failure as a failed add.
-                    return new { breakpointId = id, created = true, bound = (bool?)null, observationError = "Bound state unavailable; inspect listOwnedBreakpoints, do not repeat add" };
+                    return new { breakpointId = id, created = true, conditionVerified, bound = (bool?)null, observationError = "Bound state unavailable; inspect listOwnedBreakpoints, do not repeat add" };
                 }
+    }
+
+    private string? ObserveOwnedHit(dynamic debugger, ComScope scope)
+    {
+        try
+        {
+            if ((int)debugger.LastBreakReason != (int)EnvDTE.dbgEventReason.dbgEventReasonBreakpoint) return null;
+            object? hit = debugger.BreakpointLastHit;
+            if (hit == null) return null;
+            object identity = ExtendedAutomation.Raw(scope.Hold(hit));
+            foreach (var (id, owned) in breakpoints)
+                try { if (owned.MatchesHit(identity, scope)) return id; }
+                catch (Exception) { /* Optional identity evidence; do not infer hit by source line. */ }
+        }
+        catch (Exception) { /* Not all engines expose breakpoint identity. */ }
+        return null;
     }
 
     private object Snapshot()
@@ -396,7 +431,7 @@ internal sealed class VisualStudioSession : IDisposable
             }
             catch (Exception e) when (e is COMException or MissingMemberException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }
         }
-        return new { state, target, stopId, stopIdentity = "snapshot-observation", position, threads, stack, truncated, variablesEvaluated = false };
+        return new { state, target, stopId, stopIdentity = "snapshot-observation", position, threads, stack, truncated, variablesEvaluated = false, hitBreakpointId = state == "break" ? ObserveOwnedHit(debugger, scope) : (string?)null };
     }
 
     public void Dispose()

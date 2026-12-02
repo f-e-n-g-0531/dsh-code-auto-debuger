@@ -53,7 +53,7 @@ internal static class BuiltinCapture
         return Math.Abs((earliest - started).TotalMilliseconds) <= 100 ? id : null;
     }
 
-    internal static object Run(int pid, int seconds, string output, long expectedStartTicks)
+    internal static object Run(int pid, int seconds, string output, long expectedStartTicks, bool network = false, bool heap = false)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10)) throw new PlatformNotSupportedException("内置 ETW 录制要求 Windows 10 或更高版本。");
         if (pid <= 0 || seconds is < 5 or > 15) throw new ArgumentException("需要有效的 PID，录制时长须为 5–15 秒。");
@@ -62,9 +62,9 @@ internal static class BuiltinCapture
             throw new UnauthorizedAccessException("内置 ETW 内核 CPU 采样需要管理员权限；也可直接导入 ETL。");
         using var target = Process.GetProcessById(pid);
         // Hold a handle to the selected process for the entire recording.
-        _ = target.SafeHandle;
+        var handle = target.SafeHandle;
         string name = target.ProcessName;
-        DateTime started = target.StartTime.ToUniversalTime();
+        DateTime started = ProcessMemorySampling.GetStartTime(handle);
         if (started.Ticks != expectedStartTicks || target.HasExited)
             throw new InvalidOperationException("目标进程已退出或发生变化，请刷新列表后重新选择。");
         var firstThreadId = FindInitialThread(target, started);
@@ -78,23 +78,45 @@ internal static class BuiltinCapture
         Console.CancelKeyPress += interrupt;
         try
         {
+            object memory;
             string kernel = Path.Combine(scratch.FullName, "kernel.etl");
             string dxgi = Path.Combine(scratch.FullName, "dxgi.etl");
+            string heapFile = Path.Combine(scratch.FullName, "heap.etl");
             string merged = Path.Combine(scratch.FullName, "merged.etl");
             const TraceEventSessionOptions create = TraceEventSessionOptions.Create | TraceEventSessionOptions.NoRestartOnCreate;
             using (var cpu = new TraceEventSession(tag, kernel, create) { StopOnDispose = true, MaximumFileMB = 192, BufferSizeMB = 32 })
             using (var presents = new TraceEventSession(tag + ".DXGI", dxgi, create) { StopOnDispose = true, MaximumFileMB = 24, BufferSizeMB = 8 })
             {
                 // Never use the global NT Kernel Logger name or attach to an existing session.
-                cpu.EnableKernelProvider(KernelTraceEventParser.Keywords.Profile | KernelTraceEventParser.Keywords.ImageLoad | KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.Thread, KernelTraceEventParser.Keywords.Profile);
+                var keywords = KernelTraceEventParser.Keywords.Profile | KernelTraceEventParser.Keywords.ImageLoad |
+                    KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.Thread;
+                // Classic kernel TCP/IP emits system-wide metadata only, not packet payloads.
+                // Scope the analysis (not the raw ETL) to the selected process instance.
+                if (network) keywords |= KernelTraceEventParser.Keywords.NetworkTCPIP;
+                cpu.EnableKernelProvider(keywords, KernelTraceEventParser.Keywords.Profile);
                 presents.EnableProvider(AnalysisEntry.Dxgi, TraceEventLevel.Verbose, 0xF, new TraceEventProviderOptions { ProcessIDFilter = new List<int> { pid } });
-                if (target.WaitForExit(seconds * 1000) || stop.IsCancellationRequested)
-                    throw new InvalidOperationException("目标退出或采集取消，未生成报告。");
-                if (!presents.Stop() || !cpu.Stop()) throw new InvalidOperationException("未能正常结束自己的 ETW 会话。");
+                using var allocations = heap
+                    ? new TraceEventSession(tag + ".Heap", heapFile, create) { StopOnDispose = true, MaximumFileMB = 128, BufferSizeMB = 32 }
+                    : null;
+                if (allocations != null)
+                {
+                    // Only the PID overload attaches to an existing process without configuring IFEO.
+                    // Keep the verified handle open and recheck liveness just before enabling ETW.
+                    if (target.WaitForExit(0))
+                        throw new InvalidOperationException("目标进程已退出，请刷新列表后重新选择。");
+                    try { allocations.EnableWindowsHeapProvider(pid); }
+                    catch (Exception e)
+                    {
+                        throw new InvalidOperationException($"无法为现有目标进程启动原生堆 ETW（0x{e.HResult:X8}）：{e.Message}。未修改 IFEO 或重启目标。", e);
+                    }
+                }
+                memory = ProcessMemorySampling.Capture(target, handle, seconds * 1000, stop.Token);
+                if (allocations?.Stop() == false || !presents.Stop() || !cpu.Stop())
+                    throw new InvalidOperationException("未能正常结束自己的 ETW 会话。");
             }
-            TraceEventSession.Merge(new[] { kernel, dxgi }, merged);
+            TraceEventSession.Merge(heap ? new[] { kernel, dxgi, heapFile } : new[] { kernel, dxgi }, merged);
             File.Move(merged, destination.FullName);
-            return new { pid, name, startUtc = started, firstThreadId };
+            return new { pid, name, startUtc = started, startTicks = started.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), firstThreadId, memory };
         }
         finally
         {

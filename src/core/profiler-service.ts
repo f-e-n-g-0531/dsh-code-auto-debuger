@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   mkdir,
+  copyFile,
   lstat,
   readFile,
   readdir,
@@ -15,14 +16,27 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fail, object, type Owner } from "../protocol/types.js";
+import { summarizeProfilerEvidence } from "./profiler-evidence.js";
 
+type MemorySample = {
+  elapsedMs: number;
+  workingSetBytes: number;
+  privateBytes: number;
+};
+type CaptureMemory = {
+  durationMs: number;
+  missedSamples: number;
+  samples: MemorySample[];
+};
 type Trace = {
   owner: Owner;
   file: string;
   root?: string;
+  snapshot?: boolean;
   pid?: number;
   allowedProcess?: number;
   firstThreadId?: number;
+  memory?: CaptureMemory;
 };
 const compareOwner = (a: Owner, b: Owner) =>
   a.sessionId === b.sessionId && a.cwd === b.cwd;
@@ -42,6 +56,55 @@ const ms = (x: unknown) => {
     return fail("PROFILER_INPUT", "时间参数无效");
   return x;
 };
+function captureMemory(
+  value: unknown,
+  expectedDurationMs?: number,
+): CaptureMemory | undefined {
+  // Optional data from either the helper or a restored v1 manifest. Reject an
+  // entire malformed series without invalidating the trace or its CPU report.
+  const record = (input: unknown): Record<string, unknown> | undefined =>
+    input && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : undefined;
+  const bounded = (input: unknown, min: number, max: number): input is number =>
+    typeof input === "number" &&
+    Number.isSafeInteger(input) &&
+    input >= min &&
+    input <= max;
+  const memory = record(value);
+  if (!memory) return;
+  const { durationMs, missedSamples, samples } = memory;
+  if (
+    !bounded(durationMs, 5_000, 15_000) ||
+    durationMs % 1000 !== 0 ||
+    (expectedDurationMs !== undefined && durationMs !== expectedDurationMs) ||
+    !Array.isArray(samples)
+  )
+    return;
+  // The native sampler attempts at most one reading per 250 ms slot.
+  const slots = durationMs / 250;
+  if (
+    !bounded(missedSamples, 0, slots) ||
+    samples.length + missedSamples !== slots
+  )
+    return;
+  const validated: MemorySample[] = [];
+  let previousSlot = -1;
+  for (const entry of samples) {
+    const sample = record(entry);
+    if (!sample) return;
+    const { elapsedMs, workingSetBytes, privateBytes } = sample;
+    if (
+      !bounded(elapsedMs, (previousSlot + 1) * 250, durationMs - 1) ||
+      !bounded(workingSetBytes, 0, Number.MAX_SAFE_INTEGER) ||
+      !bounded(privateBytes, 0, Number.MAX_SAFE_INTEGER)
+    )
+      return;
+    validated.push({ elapsedMs, workingSetBytes, privateBytes });
+    previousSlot = Math.floor(elapsedMs / 250);
+  }
+  return { durationMs, missedSamples, samples: validated };
+}
 async function workspaceEtl(cwd: string, value: unknown) {
   if (
     typeof value !== "string" ||
@@ -148,11 +211,25 @@ function defaults(value: unknown) {
 
 export class ProfilerService {
   private readonly traces = new Map<string, Trace>();
+  private readonly evidence = new Map<
+    string,
+    {
+      owner: Owner;
+      expiresAt: number;
+      traceId: string;
+      index: number;
+      start: number;
+      end: number;
+      pdb: string;
+      fileIdentity: string;
+    }
+  >();
   private busy?: Promise<unknown>;
   private disposed = false;
   constructor(
     private readonly executable?: string,
     private readonly defaultsFile?: string,
+    private readonly snapshotImports = false,
   ) {}
   private store() {
     if (!this.defaultsFile) return fail("PROFILER_SETTINGS", "录制存储未配置");
@@ -185,12 +262,17 @@ export class ProfilerService {
     )
       return fail("PROFILER_TRACE", "持久化录制索引无效");
     let trace: Trace;
-    if (record.kind === "capture") {
+    if (
+      record.kind === "capture" ||
+      (this.snapshotImports && record.kind === "snapshot")
+    ) {
       const root = path.join(this.store(), record.id);
       const file = path.join(root, "recording.etl");
       const size = await lstat(file);
       if (
         !(await lstat(root)).isDirectory() ||
+        (this.snapshotImports &&
+          (await realpath(root)).toLowerCase() !== root.toLowerCase()) ||
         !size.isFile() ||
         size.size <= 0 ||
         size.size > maxTrace
@@ -200,11 +282,16 @@ export class ProfilerService {
         owner,
         root,
         file,
-        pid: integer(record.pid, 1, 0x7fffffff),
+        snapshot: record.kind === "snapshot",
+        pid:
+          record.kind === "snapshot"
+            ? undefined
+            : integer(record.pid, 1, 0x7fffffff),
         firstThreadId:
           record.firstThreadId === undefined
             ? undefined
             : integer(record.firstThreadId, 1, 0x7fffffff),
+        memory: captureMemory(record.memory),
       };
     } else if (record.kind === "import") {
       if (
@@ -225,9 +312,10 @@ export class ProfilerService {
       owner: trace.owner,
       ...(trace.root
         ? {
-            kind: "capture",
+            kind: trace.snapshot ? "snapshot" : "capture",
             pid: trace.pid,
             firstThreadId: trace.firstThreadId,
+            memory: trace.memory,
           }
         : {
             kind: "import",
@@ -279,6 +367,7 @@ export class ProfilerService {
     this.disposed = true;
     await this.busy?.catch(() => {});
     this.traces.clear();
+    this.evidence.clear();
   }
   private async remove(trace: Trace) {
     if (trace.root) await rm(trace.root, { recursive: true, force: true });
@@ -308,6 +397,237 @@ export class ProfilerService {
       if (this.busy === work) this.busy = undefined;
     }
   }
+  /** Internal only: explicitly copy the original session recording without removing it. */
+  async copyLegacyTo(
+    destination: ProfilerService,
+    owner: Owner,
+    targetOwner: Owner,
+    signal?: AbortSignal,
+  ) {
+    const current = await this.invoke("current", {}, owner, signal);
+    const trace = this.find(current.traceId, owner);
+    const before = await this.evidenceFileIdentity(trace);
+    const id = randomUUID();
+    const root = path.join(destination.store(), id);
+    await mkdir(destination.store(), { recursive: true });
+    await mkdir(root);
+    const snapshot = {
+      ...trace,
+      owner: targetOwner,
+      root,
+      file: path.join(root, "recording.etl"),
+      snapshot: trace.pid === undefined,
+      allowedProcess: undefined,
+    };
+    try {
+      await copyFile(trace.file, snapshot.file);
+      signal?.throwIfAborted();
+      if (before !== (await this.evidenceFileIdentity(trace)))
+        fail("PROFILER_TRACE", "原始 ETL 已更改");
+      await destination.evidenceFileIdentity(snapshot);
+      await destination.persist(id, snapshot);
+      destination.traces.set(id, snapshot);
+      return { traceId: id, pid: snapshot.pid };
+    } catch (error) {
+      await destination.remove(snapshot).catch(() => {});
+      throw error;
+    }
+  }
+  async collectDiagnostic(
+    selection: {
+      traceId: string;
+      processIndex: number;
+      startMs: number;
+      endMs: number;
+      pdbDir: string;
+      focus: "cpu" | "heap" | "memory" | "network";
+    },
+    owner: Owner,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const { traceId, processIndex, startMs, endMs, pdbDir, focus } = selection;
+    await this.invoke("current", {}, owner, signal);
+    const grant = await this.invoke(
+      "prepareEvidence",
+      { traceId, processIndex, startMs, endMs, pdbDir },
+      owner,
+      signal,
+    );
+    try {
+      if (focus === "memory" || focus === "network")
+        return await this.readEvidence(
+          { evidenceId: grant.evidenceId, kind: focus },
+          owner,
+          signal,
+        );
+      const kind = focus === "heap" ? "heap-events" : "cpu-events";
+      const events: any[] = [];
+      let nextOffset: number | null = 0;
+      let meta: Record<string, unknown> = {};
+      let bytes = 0;
+      for (let page = 0; page < 4 && nextOffset !== null; page++) {
+        const result = await this.readEvidence(
+          { evidenceId: grant.evidenceId, kind, offset: nextOffset, limit: 8 },
+          owner,
+          signal,
+        );
+        const {
+          events: rows,
+          nextOffset: next,
+          offset: _offset,
+          ...facts
+        } = result.evidence;
+        meta = facts;
+        for (const row of rows) {
+          const size = Buffer.byteLength(JSON.stringify(row));
+          if (bytes + size > 85_000)
+            return {
+              ...meta,
+              events,
+              complete: false,
+              nextOffset: events.length,
+            };
+          bytes += size;
+          events.push(row);
+        }
+        nextOffset = next;
+      }
+      return { ...meta, events, complete: nextOffset === null, nextOffset };
+    } finally {
+      this.evidence.delete(grant.evidenceId);
+    }
+  }
+  private revokeEvidence(traceId: string) {
+    for (const [id, entry] of this.evidence)
+      if (entry.traceId === traceId) this.evidence.delete(id);
+  }
+  private async evidenceFileIdentity(trace: Trace) {
+    const file = trace.root
+      ? trace.file
+      : await workspaceEtl(
+          trace.owner.cwd,
+          path.relative(trace.owner.cwd, trace.file),
+        );
+    if (
+      this.snapshotImports &&
+      trace.root &&
+      (await realpath(trace.root)).toLowerCase() !== trace.root.toLowerCase()
+    )
+      return fail("PROFILER_TRACE", "录制目录已更改");
+    const info = await lstat(file, { bigint: true });
+    if (!info.isFile() || info.size === 0n || info.size > BigInt(maxTrace))
+      return fail("PROFILER_TRACE", "录制文件已不可用");
+    return [
+      file,
+      info.dev,
+      info.ino,
+      info.size,
+      info.mtimeNs,
+      info.ctimeNs,
+    ].join(":");
+  }
+  async readEvidence(raw: unknown, who: Owner, signal?: AbortSignal) {
+    const { evidenceId, kind, offset, limit } = object(raw, [
+      "evidenceId",
+      "kind",
+      "offset",
+      "limit",
+    ]);
+    if (
+      kind !== "cpu" &&
+      kind !== "memory" &&
+      kind !== "heap" &&
+      kind !== "network" &&
+      kind !== "cpu-events" &&
+      kind !== "heap-events"
+    )
+      fail("PROFILER_INPUT", "未知性能证据类型");
+    const entry =
+      typeof evidenceId === "string"
+        ? this.evidence.get(evidenceId)
+        : undefined;
+    if (
+      !entry ||
+      entry.expiresAt <= Date.now() ||
+      !compareOwner(entry.owner, who)
+    )
+      return fail(
+        "PROFILER_EVIDENCE",
+        "性能证据未授权或已过期，请在本会话面板重新准备",
+      );
+    const trace = this.find(entry.traceId, who);
+    if (trace.pid !== undefined && trace.allowedProcess !== entry.index)
+      return fail("PROFILER_TRACE", "原进程实例不再可用，请重新准备证据");
+    signal?.throwIfAborted();
+    if ((await this.evidenceFileIdentity(trace)) !== entry.fileIdentity)
+      return fail("PROFILER_EVIDENCE", "ETL 已更改，请重新选择并准备证据");
+    const stackKind =
+      kind === "cpu-events"
+        ? "cpu"
+        : kind === "heap-events"
+          ? "heap"
+          : undefined;
+    if (!stackKind && (offset !== undefined || limit !== undefined))
+      return fail("PROFILER_INPUT", "仅原始调用栈支持分页");
+    const rawResult = stackKind
+      ? await this.invoke(
+          "stackEvidence",
+          {
+            traceId: entry.traceId,
+            processIndex: entry.index,
+            startMs: entry.start,
+            endMs: entry.end,
+            pdbDir: entry.pdb,
+            stackKind,
+            offset: offset ?? 0,
+            limit: limit ?? 8,
+          },
+          who,
+          signal,
+        )
+      : kind === "memory"
+        ? trace.memory
+        : await this.invoke(
+            kind === "cpu" ? "analyze" : kind,
+            {
+              traceId: entry.traceId,
+              processIndex: entry.index,
+              startMs: entry.start,
+              endMs: entry.end,
+              ...(kind === "network" ? {} : { pdbDir: entry.pdb }),
+            },
+            who,
+            signal,
+          );
+    signal?.throwIfAborted();
+    if (
+      (await this.evidenceFileIdentity(trace)) !== entry.fileIdentity ||
+      this.disposed ||
+      this.evidence.get(evidenceId) !== entry ||
+      Date.now() >= entry.expiresAt ||
+      this.traces.get(entry.traceId) !== trace
+    )
+      return fail("PROFILER_EVIDENCE", "证据已过期或记录已替换");
+    return {
+      kind,
+      processIndex: entry.index,
+      ...(kind === "memory"
+        ? { scope: "whole_memory_recording" }
+        : {
+            scope: "selected_etl_interval",
+            startMs: entry.start,
+            endMs: entry.end,
+          }),
+      evidence: stackKind
+        ? rawResult
+        : summarizeProfilerEvidence(
+            kind as "cpu" | "heap" | "memory" | "network",
+            kind === "network"
+              ? { ...rawResult, startMs: entry.start, endMs: entry.end }
+              : rawResult,
+          ),
+    };
+  }
   private async perform(
     endpoint: string,
     payload: unknown,
@@ -323,10 +643,102 @@ export class ProfilerService {
         "inspect",
         "frames",
         "analyze",
+        "heap",
+        "network",
       ].includes(endpoint)
     )
       await this.restore(owner);
     switch (endpoint) {
+      case "stackEvidence": {
+        const a = object(payload, [
+          "traceId",
+          "processIndex",
+          "startMs",
+          "endMs",
+          "pdbDir",
+          "stackKind",
+          "offset",
+          "limit",
+        ]);
+        const trace = this.find(a.traceId, owner);
+        if (a.stackKind !== "cpu" && a.stackKind !== "heap")
+          return fail("PROFILER_INPUT", "无效栈类型");
+        const file = trace.root
+          ? trace.file
+          : await workspaceEtl(owner.cwd, path.relative(owner.cwd, trace.file));
+        return run(
+          this.exe,
+          [
+            "stack-events",
+            file,
+            String(a.processIndex),
+            resolvePdbDirectory(owner.cwd, a.pdbDir),
+            String(a.startMs),
+            String(a.endMs),
+            a.stackKind,
+            String(integer(a.offset, 0, 0x7fffffff)),
+            String(integer(a.limit, 1, 24)),
+          ],
+          180_000,
+          signal,
+        );
+      }
+      case "prepareEvidence": {
+        const a = object(payload, [
+          "traceId",
+          "processIndex",
+          "startMs",
+          "endMs",
+          "pdbDir",
+        ]);
+        const trace = this.find(a.traceId, owner);
+        const index = integer(a.processIndex, 0, 0x7fffffff);
+        if (trace.pid !== undefined && trace.allowedProcess !== index)
+          return fail("PROFILER_TRACE", "仅可分析录制时选中的进程");
+        const start = ms(a.startMs),
+          end = ms(a.endMs);
+        if (start >= end)
+          return fail("PROFILER_INPUT", "结束时间必须晚于开始时间");
+        resolvePdbDirectory(owner.cwd, a.pdbDir);
+        const fileIdentity = await this.evidenceFileIdentity(trace);
+        const inspected = await this.perform(
+          "inspect",
+          { traceId: a.traceId },
+          owner,
+          signal,
+        );
+        const row = inspected.processes?.find(
+          (p: { index: number }) => p.index === index,
+        );
+        if (
+          !row ||
+          !Number.isFinite(row.startMs) ||
+          !Number.isFinite(row.endMs) ||
+          start < row.startMs ||
+          end > row.endMs
+        )
+          return fail("PROFILER_INPUT", "请选择该进程生命周期内的 ETL 区间");
+        if ((await this.evidenceFileIdentity(trace)) !== fileIdentity)
+          return fail("PROFILER_EVIDENCE", "ETL 在读取过程中发生变化");
+        signal?.throwIfAborted();
+        for (const [id, x] of this.evidence)
+          if (x.expiresAt <= Date.now()) this.evidence.delete(id);
+        if (this.evidence.size >= 64)
+          return fail("PROFILER_LIMIT", "待分析证据已达上限，请稍后重试");
+        const evidenceId = randomUUID(),
+          expiresAt = Date.now() + 15 * 60_000;
+        this.evidence.set(evidenceId, {
+          owner,
+          expiresAt,
+          traceId: a.traceId,
+          index,
+          start,
+          end,
+          pdb: a.pdbDir,
+          fileIdentity,
+        });
+        return { evidenceId, expiresAt };
+      }
       case "getDefaults":
       case "saveDefaults":
         return this.settings(endpoint, payload);
@@ -351,7 +763,14 @@ export class ProfilerService {
           payload,
           endpoint === "import"
             ? ["etlPath"]
-            : ["pid", "durationSeconds", "startTicks", "replaceTraceId"],
+            : [
+                "pid",
+                "durationSeconds",
+                "startTicks",
+                "replaceTraceId",
+                "includeNetwork",
+                "includeHeap",
+              ],
         );
         const replacing =
           endpoint === "record" && a.replaceTraceId !== undefined;
@@ -378,12 +797,41 @@ export class ProfilerService {
             owner,
             file: await workspaceEtl(owner.cwd, a.etlPath),
           };
+          if (this.snapshotImports) {
+            const root = path.join(this.store(), traceId);
+            await mkdir(root);
+            const snapshot = {
+              owner,
+              root,
+              file: path.join(root, "recording.etl"),
+              snapshot: true,
+            };
+            try {
+              const before = await this.evidenceFileIdentity(trace);
+              await copyFile(trace.file, snapshot.file);
+              signal?.throwIfAborted();
+              if (before !== (await this.evidenceFileIdentity(trace)))
+                fail("PROFILER_TRACE", "导入期间原始 ETL 已更改");
+              await this.evidenceFileIdentity(snapshot);
+              trace = snapshot;
+            } catch (error) {
+              await this.remove(snapshot).catch(() => {});
+              throw error;
+            }
+          }
         } else {
           if (
             typeof a.startTicks !== "string" ||
             !/^[1-9][0-9]{0,17}$/.test(a.startTicks)
           )
             return fail("PROFILER_INPUT", "请从运行中的进程列表重新选择目标。");
+          if (
+            a.includeNetwork !== undefined &&
+            typeof a.includeNetwork !== "boolean"
+          )
+            return fail("PROFILER_INPUT", "网络采集选项必须为布尔值");
+          if (a.includeHeap !== undefined && typeof a.includeHeap !== "boolean")
+            return fail("PROFILER_INPUT", "堆分配录制选项必须为布尔值");
           const pid = integer(a.pid, 1, 0x7fffffff);
           const duration = integer(a.durationSeconds, 5, 15);
           const root = path.join(this.store(), traceId);
@@ -400,6 +848,11 @@ export class ProfilerService {
                 String(duration),
                 trace.file,
                 a.startTicks,
+                ...(a.includeHeap === true
+                  ? [a.includeNetwork === true ? "heap-network" : "heap"]
+                  : a.includeNetwork === true
+                    ? ["network"]
+                    : []),
               ],
               undefined,
             );
@@ -408,6 +861,8 @@ export class ProfilerService {
               captured.firstThreadId > 0
             )
               trace.firstThreadId = captured.firstThreadId;
+            if (captured?.pid === pid && captured.startTicks === a.startTicks)
+              trace.memory = captureMemory(captured.memory, duration * 1000);
             const info = await stat(trace.file);
             if (!info.isFile() || info.size === 0 || info.size > maxTrace)
               fail("PROFILER_TRACE", "采集文件为空或超过大小上限");
@@ -425,6 +880,7 @@ export class ProfilerService {
         this.traces.set(traceId, trace);
         if (prior) {
           this.traces.delete(prior[0]);
+          this.revokeEvidence(prior[0]);
           await this.remove(prior[1]).catch(() => {});
         }
         return { traceId, pid: trace.pid };
@@ -434,16 +890,21 @@ export class ProfilerService {
         const trace = this.find(a.traceId, owner);
         await rm(this.manifest(owner));
         this.traces.delete(a.traceId);
+        this.revokeEvidence(a.traceId);
         await this.remove(trace);
         return {};
       }
       case "inspect":
       case "frames":
-      case "analyze": {
+      case "analyze":
+      case "heap":
+      case "network": {
+        const hasRange = ["analyze", "heap", "network"].includes(endpoint);
         const a = object(payload, [
           "traceId",
           ...(endpoint === "inspect" ? [] : ["processIndex"]),
-          ...(endpoint === "analyze" ? ["pdbDir", "startMs", "endMs"] : []),
+          ...(hasRange ? ["startMs", "endMs"] : []),
+          ...(endpoint === "analyze" || endpoint === "heap" ? ["pdbDir"] : []),
         ]);
         const trace = this.find(a.traceId, owner);
         const file = trace.root
@@ -459,23 +920,31 @@ export class ProfilerService {
             );
           args.push(String(index));
         }
-        if (endpoint === "analyze") {
+        if (hasRange) {
           const begin = ms(a.startMs),
             end = ms(a.endMs);
           if (begin >= end)
             return fail("PROFILER_INPUT", "结束时间必须晚于开始时间");
-          const pdb = resolvePdbDirectory(owner.cwd, a.pdbDir);
-          args.push(pdb, String(begin), String(end));
+          if (endpoint !== "network")
+            args.push(resolvePdbDirectory(owner.cwd, a.pdbDir));
+          args.push(String(begin), String(end));
         }
         const result = await run(this.exe, args, 180_000, signal);
-        if (endpoint === "inspect" && trace.pid !== undefined) {
-          const rows = result.processes.filter(
-            (p: { pid: number }) => p.pid === trace.pid,
-          );
-          trace.allowedProcess = rows.length === 1 ? rows[0].index : undefined;
-          if (trace.allowedProcess === undefined)
-            return fail("PROFILER_TRACE", "ETL 未唯一识别录制时选中的进程");
-          result.processes = rows;
+        if (endpoint === "inspect") {
+          // Only stored data from our own recording can accompany an inspect.
+          delete result.memory;
+          if (trace.pid !== undefined) {
+            const rows = result.processes.filter(
+              (p: { pid: number }) => p.pid === trace.pid,
+            );
+            const index = rows.length === 1 ? rows[0].index : undefined;
+            trace.allowedProcess = undefined;
+            if (!Number.isSafeInteger(index) || index < 0 || index > 0x7fffffff)
+              return fail("PROFILER_TRACE", "ETL 未唯一识别录制时选中的进程");
+            trace.allowedProcess = index;
+            result.processes = rows;
+            if (trace.memory) result.memory = trace.memory;
+          }
         }
         if (
           endpoint === "analyze" &&

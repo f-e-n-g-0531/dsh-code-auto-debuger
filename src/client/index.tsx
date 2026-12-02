@@ -55,9 +55,9 @@ export function apply(ctx: { connection: Connection; slots: any }) {
         aria-label="性能分析内容"
       >
         <ProfilerPanel
-          key={JSON.stringify([session?.id, session?.cwd])}
           connection={ctx.connection}
-          sessionId={session?.id}
+          shared
+          workspaceSessionId={session?.id}
         />
       </div>
     );

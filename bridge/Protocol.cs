@@ -53,6 +53,28 @@ internal static class Protocol
         return n;
     }
 
+    internal static string? BreakpointCondition(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("condition", out var condition)) return null;
+        Fields(condition, "field", "operator", "value");
+        var field = Text(condition, "field", 128);
+        var op = Text(condition, "operator", 2);
+        if (op is not ("==" or "!=") || !System.Text.RegularExpressions.Regex.IsMatch(field,
+            @"\A[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*\z"))
+            throw new BridgeError("INVALID_REQUEST", "Expected a field path and == or !=");
+        if (!condition.TryGetProperty("value", out var value))
+            throw new BridgeError("INVALID_REQUEST", "Condition value is required");
+        var literal = value.ValueKind switch
+        {
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            JsonValueKind.Number when value.TryGetDecimal(out var n) && n == decimal.Truncate(n) && n >= int.MinValue && n <= int.MaxValue =>
+                ((int)n).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => throw new BridgeError("INVALID_REQUEST", "Expected int32 or boolean condition value")
+        };
+        return $"{field} {op} {literal}";
+    }
+
     // Bounded byte reader: never allocates an unbounded ReadLine string. Drain one
     // oversized record so subsequent records remain framed correctly.
     public static IEnumerable<(string? Line, string? Error)> ReadLines(Stream stream)

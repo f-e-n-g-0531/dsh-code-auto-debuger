@@ -2,7 +2,7 @@ import path from "node:path";
 import { realpath } from "node:fs/promises";
 import { object, fail, type Step } from "../protocol/types.js";
 const fields: Record<string, string[]> = {
-  breakpointAdd: ["file", "line"],
+  breakpointAdd: ["file", "line", "condition"],
   breakpointRemove: ["breakpointId"],
   launch: [],
   attach: ["processId"],
@@ -76,6 +76,31 @@ export async function validatePlan(raw: unknown, cwd: string) {
         p.line > 10000000
       )
         fail("INVALID_PLAN", "Invalid breakpoint");
+      if (Object.hasOwn(p, "condition")) {
+        if (o.allowEvaluation !== true)
+          fail(
+            "RISK_NOT_AUTHORIZED",
+            "Conditional breakpoints may execute target code on hit; explicitly opt in",
+          );
+        const c = object(p.condition, ["field", "operator", "value"]);
+        if (
+          typeof c.field !== "string" ||
+          c.field.length > 128 ||
+          !/^[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*(?![\s\S])/.test(
+            c.field,
+          ) ||
+          (c.operator !== "==" && c.operator !== "!=") ||
+          (typeof c.value !== "boolean" &&
+            (!Number.isInteger(c.value) ||
+              c.value < -2147483648 ||
+              c.value > 2147483647))
+        )
+          fail(
+            "INVALID_PLAN",
+            "Expected a field path, == or !=, and int32 or boolean",
+          );
+        p.condition = { field: c.field, operator: c.operator, value: c.value };
+      }
       p.file = await canonicalInside(cwd, path.resolve(cwd, p.file));
     }
     if (

@@ -87,6 +87,19 @@ test('built ModuleLoader artifact registers main and sidebar slots without makin
   assert.equal(scroll.props.className, 'ad-profiler-scroll');
   assert.equal(scroll.props.tabIndex, 0);
   assert.equal(scroll.props.role, 'region');
+  const panel = scroll.props.children;
+  assert.equal(panel.props.shared, true);
+  assert.equal(panel.props.workspaceSessionId, undefined);
+  assert.equal(panel.props.sendPrompt, undefined);
+  assert.equal(panel.props.sessionId, undefined);
+  const withWorkspace = id => performance.component({
+    useSessions: select => select({ byId: { [id]: { id, retainedBy: { mainView: 1 } } } }),
+  }).props.children;
+  assert.equal(withWorkspace('left').props.workspaceSessionId, 'left');
+  assert.equal(withWorkspace('right').props.workspaceSessionId, 'right');
+  assert.equal(withWorkspace('left').type, withWorkspace('right').type);
+  assert.equal(withWorkspace('left').key, null);
+  assert.equal(withWorkspace('right').key, null);
   assert.equal(registrations.find(x => x.meta.id === 'auto-debug-profiler').meta.label(), '性能分析');
   assert(registrations.every(row => typeof row.component === 'function'));
   assert.deepEqual([...new Set(dependencies)], ['react']);

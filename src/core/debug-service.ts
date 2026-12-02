@@ -20,6 +20,7 @@ type Connection = {
   target: Target;
   busy: boolean;
   uncertain?: boolean;
+  breakpointCleanupId?: string;
   owner: Owner;
   dynamic?: boolean;
 };
@@ -983,6 +984,25 @@ export class DebugService {
             fail("TARGET_CHANGED", "Attach PID was reused");
         }
         signal.throwIfAborted();
+        if (
+          c.breakpointCleanupId &&
+          ["breakpointAdd", "launch", "attach", "continue", "step"].includes(
+            s.action,
+          )
+        )
+          fail(
+            "BREAKPOINT_CLEANUP_REQUIRED",
+            "Remove the unverified breakpoint before proceeding",
+          );
+        if (
+          s.action === "breakpointAdd" &&
+          s.params.condition !== undefined &&
+          !["design", "break"].includes(observed.state)
+        )
+          fail(
+            "INVALID_STATE",
+            "Conditional breakpoints require design or paused mode",
+          );
         inFlightMutation = mutating.has(s.action);
         let value: any;
         if (s.action === "waitForBreak") {
@@ -1014,6 +1034,21 @@ export class DebugService {
           awaitingLaunch = s.action === "launch";
         }
         inFlightMutation = false;
+        const conditionRejected =
+          s.action === "breakpointAdd" &&
+          s.params.condition !== undefined &&
+          value?.conditionVerified !== true;
+        if (
+          conditionRejected &&
+          value?.cleanupRequired === true &&
+          typeof value.breakpointId === "string"
+        )
+          c.breakpointCleanupId = value.breakpointId;
+        if (
+          s.action === "breakpointRemove" &&
+          s.params.breakpointId === c.breakpointCleanupId
+        )
+          delete c.breakpointCleanupId;
         const encoded = JSON.stringify(value);
         if (Buffer.byteLength(encoded) > 256 * 1024)
           value = {
@@ -1029,6 +1064,11 @@ export class DebugService {
         });
         r.updatedAt = new Date().toISOString();
         await this.persist(c, r);
+        if (conditionRejected)
+          fail(
+            "CONDITION_NOT_VERIFIED",
+            "Condition not verified; inspect breakpoint evidence and any required cleanup. Do not repeat Add",
+          );
       }
       r.status = "succeeded";
       r.externalState = "last_observed_not_stopped";
