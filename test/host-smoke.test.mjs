@@ -334,10 +334,17 @@ test(
     const ctx = new cordis.Context();
     ctx.provide("systemPrompt", { tools() {} });
     const registry = new sdk.ToolsService(ctx);
+    if (registry.setRoot) {
+      const pipeline = createRequire(sdkPaths.tools).resolve("@deepseek-ai/dsh-tools/pipeline");
+      const { NativeToolRegistry } = await import(pathToFileURL(pipeline).href);
+      registry.setRoot(new NativeToolRegistry());
+    }
     const x = await fixture(t, registry);
-    const definitions = registry.definitions();
+    const definitions = registry.setRoot ? registry.getAll() : registry.definitions();
     assert.equal(definitions.length, 17);
-    const schemas = registry.schemas();
+    const schemas = registry.setRoot
+      ? definitions.map((definition) => sdk.projectToolSchema(definition, true))
+      : registry.schemas();
     assert.equal(schemas.length, 17);
     assert(
       schemas.every(
